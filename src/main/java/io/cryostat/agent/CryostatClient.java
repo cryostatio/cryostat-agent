@@ -264,54 +264,53 @@ public class CryostatClient {
         HttpPost req =
                 new HttpPost(baseUri.resolve("/api/beta/diagnostics/heapdump/upload/" + jvmId));
 
-        CountingInputStream is = getRecordingInputStream(heapDump);
-
-        MultipartEntityBuilder entityBuilder =
-                MultipartEntityBuilder.create()
-                        .addPart(
-                                FormBodyPartBuilder.create(
-                                                "heapDump",
-                                                new InputStreamBody(
-                                                        is,
-                                                        ContentType.APPLICATION_OCTET_STREAM,
-                                                        heapDumpName))
-                                        .build())
-                        .addPart(
-                                FormBodyPartBuilder.create(
-                                                "jobId",
-                                                new StringBody(requestId, ContentType.TEXT_PLAIN))
-                                        .build());
-        req.setEntity(entityBuilder.build());
-        return supply(
-                        req,
-                        (res) -> {
-                            Instant finish = Instant.now();
-                            log.trace(
-                                    "{} {} ({} -> {}): {}/{}",
-                                    req.getMethod(),
-                                    res.getCode(),
-                                    heapDumpName,
-                                    req.getRequestUri(),
-                                    FileUtils.byteCountToDisplaySize(is.getByteCount()),
-                                    Duration.between(start, finish));
-                            assertOkStatus(req, res);
-                            return (Void) null;
-                        })
-                .whenComplete(
-                        (v, t) -> {
-                            try {
-                                is.close();
-                            } catch (IOException ioe) {
-                                log.warn("Failed to close heap dump upload stream", ioe);
-                            }
-                            // Heap dump files tend to be very large, clean up after uploading
-                            try {
-                                Files.delete(heapDump);
-                            } catch (IOException ioe) {
-                                log.warn("Failed to delete heap dump: ", heapDump.toString());
-                            }
-                            req.reset();
-                        });
+        return CompletableFuture.supplyAsync(
+                () -> {
+                    try (CountingInputStream is = getRecordingInputStream(heapDump)) {
+                        MultipartEntityBuilder entityBuilder =
+                                MultipartEntityBuilder.create()
+                                        .addPart(
+                                                FormBodyPartBuilder.create(
+                                                                "heapDump",
+                                                                new InputStreamBody(
+                                                                        is,
+                                                                        ContentType
+                                                                                .APPLICATION_OCTET_STREAM,
+                                                                        heapDumpName))
+                                                        .build())
+                                        .addPart(
+                                                FormBodyPartBuilder.create(
+                                                                "jobId",
+                                                                new StringBody(
+                                                                        requestId,
+                                                                        ContentType.TEXT_PLAIN))
+                                                        .build());
+                        req.setEntity(entityBuilder.build());
+                        ClassicHttpResponse res = executeQuiet(req);
+                        Instant finish = Instant.now();
+                        log.trace(
+                                "{} {} ({} -> {}): {}/{}",
+                                req.getMethod(),
+                                res.getCode(),
+                                heapDumpName,
+                                req.getRequestUri(),
+                                FileUtils.byteCountToDisplaySize(is.getByteCount()),
+                                Duration.between(start, finish));
+                        assertOkStatus(req, res);
+                        return (Void) null;
+                    } catch (IOException ioe) {
+                        throw new CompletionException(ioe);
+                    } finally {
+                        // Heap dump files tend to be very large, clean up after uploading
+                        try {
+                            Files.delete(heapDump);
+                        } catch (IOException ioe) {
+                            log.warn("Failed to delete heap dump: ", heapDump.toString());
+                        }
+                        req.reset();
+                    }
+                },
+                executor);
     }
 
     public CompletableFuture<Void> upload(
@@ -359,62 +358,72 @@ public class CryostatClient {
                 Files.size(recording),
                 req.getRequestUri());
 
-        CountingInputStream is = getRecordingInputStream(recording);
-        MultipartEntityBuilder entityBuilder =
-                MultipartEntityBuilder.create()
-                        .addPart(
-                                FormBodyPartBuilder.create(
-                                                "recording",
-                                                new InputStreamBody(
-                                                        is,
-                                                        ContentType.APPLICATION_OCTET_STREAM,
-                                                        fileName))
-                                        .build())
-                        .addPart(
-                                FormBodyPartBuilder.create(
-                                                "labels",
-                                                new StringBody(
-                                                        mapper.writeValueAsString(labels),
-                                                        ContentType.APPLICATION_JSON))
-                                        .build())
-                        .addPart(
-                                FormBodyPartBuilder.create(
-                                                "maxFiles",
-                                                new StringBody(
-                                                        Integer.toString(maxFiles),
-                                                        ContentType.TEXT_PLAIN))
-                                        .build());
-        req.setEntity(entityBuilder.build());
         CompletableFuture<Void> deadline = new CompletableFuture<>();
         CompletableFuture<Void> upload =
-                supply(
-                        req,
-                        (res) -> {
-                            Instant finish = Instant.now();
-                            log.trace(
-                                    "{} {} ({} -> {}): {}/{}",
-                                    req.getMethod(),
-                                    res.getCode(),
-                                    fileName,
-                                    req.getRequestUri(),
-                                    FileUtils.byteCountToDisplaySize(is.getByteCount()),
-                                    Duration.between(start, finish));
-                            assertOkStatus(req, res);
-                            return (Void) null;
-                        });
+                CompletableFuture.supplyAsync(
+                        () -> {
+                            try (CountingInputStream is = getRecordingInputStream(recording)) {
+                                MultipartEntityBuilder entityBuilder =
+                                        MultipartEntityBuilder.create()
+                                                .addPart(
+                                                        FormBodyPartBuilder.create(
+                                                                        "recording",
+                                                                        new InputStreamBody(
+                                                                                is,
+                                                                                ContentType
+                                                                                        .APPLICATION_OCTET_STREAM,
+                                                                                fileName))
+                                                                .build())
+                                                .addPart(
+                                                        FormBodyPartBuilder.create(
+                                                                        "labels",
+                                                                        new StringBody(
+                                                                                mapper
+                                                                                        .writeValueAsString(
+                                                                                                labels),
+                                                                                ContentType
+                                                                                        .APPLICATION_JSON))
+                                                                .build())
+                                                .addPart(
+                                                        FormBodyPartBuilder.create(
+                                                                        "maxFiles",
+                                                                        new StringBody(
+                                                                                Integer.toString(
+                                                                                        maxFiles),
+                                                                                ContentType
+                                                                                        .TEXT_PLAIN))
+                                                                .build());
+                                req.setEntity(entityBuilder.build());
+                                ClassicHttpResponse res = executeQuiet(req);
+                                Instant finish = Instant.now();
+                                log.trace(
+                                        "{} {} ({} -> {}): {}/{}",
+                                        req.getMethod(),
+                                        res.getCode(),
+                                        fileName,
+                                        req.getRequestUri(),
+                                        FileUtils.byteCountToDisplaySize(is.getByteCount()),
+                                        Duration.between(start, finish));
+                                assertOkStatus(req, res);
+                                return (Void) null;
+                            } catch (IOException e) {
+                                throw new CompletionException(e);
+                            } finally {
+                                req.reset();
+                            }
+                        },
+                        executor);
         if (uploadTimeoutMs > 0) {
             deadline.orTimeout(uploadTimeoutMs, TimeUnit.MILLISECONDS)
                     .exceptionally(
                             t -> {
                                 if (t instanceof TimeoutException) {
                                     log.warn(
-                                            "{} upload of {} to {} exceeded {}ms after {} bytes"
-                                                    + " sent, aborting request",
+                                            "{} upload of {} to {} exceeded {}ms, aborting request",
                                             pushType,
                                             fileName,
                                             req.getRequestUri(),
-                                            uploadTimeoutMs,
-                                            is.getByteCount());
+                                            uploadTimeoutMs);
                                     req.cancel();
                                 }
                                 return null;
@@ -425,19 +434,12 @@ public class CryostatClient {
                     deadline.complete(null);
                     if (t != null) {
                         log.warn(
-                                "{} upload of {} to {} failed after {} bytes sent",
+                                "{} upload of {} to {} failed",
                                 pushType,
                                 fileName,
                                 req.getRequestUri(),
-                                is.getByteCount(),
                                 t);
                     }
-                    try {
-                        is.close();
-                    } catch (IOException ioe) {
-                        log.warn("Failed to close recording upload stream", ioe);
-                    }
-                    req.reset();
                 });
     }
 
