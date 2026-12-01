@@ -265,52 +265,63 @@ public class CryostatClient {
                 new HttpPost(baseUri.resolve("/api/beta/diagnostics/heapdump/upload/" + jvmId));
 
         return CompletableFuture.supplyAsync(
-                () -> {
-                    try (CountingInputStream is = getRecordingInputStream(heapDump)) {
-                        MultipartEntityBuilder entityBuilder =
-                                MultipartEntityBuilder.create()
-                                        .addPart(
-                                                FormBodyPartBuilder.create(
-                                                                "heapDump",
-                                                                new InputStreamBody(
-                                                                        is,
-                                                                        ContentType
-                                                                                .APPLICATION_OCTET_STREAM,
-                                                                        heapDumpName))
-                                                        .build())
-                                        .addPart(
-                                                FormBodyPartBuilder.create(
-                                                                "jobId",
-                                                                new StringBody(
-                                                                        requestId,
-                                                                        ContentType.TEXT_PLAIN))
-                                                        .build());
-                        req.setEntity(entityBuilder.build());
-                        ClassicHttpResponse res = executeQuiet(req);
-                        Instant finish = Instant.now();
-                        log.trace(
-                                "{} {} ({} -> {}): {}/{}",
-                                req.getMethod(),
-                                res.getCode(),
-                                heapDumpName,
-                                req.getRequestUri(),
-                                FileUtils.byteCountToDisplaySize(is.getByteCount()),
-                                Duration.between(start, finish));
-                        assertOkStatus(req, res);
-                        return (Void) null;
-                    } catch (IOException ioe) {
-                        throw new CompletionException(ioe);
-                    } finally {
-                        // Heap dump files tend to be very large, clean up after uploading
-                        try {
-                            Files.delete(heapDump);
-                        } catch (IOException ioe) {
-                            log.warn("Failed to delete heap dump: ", heapDump.toString());
-                        }
-                        req.reset();
-                    }
-                },
-                executor);
+                        () -> {
+                            try (CountingInputStream is = getRecordingInputStream(heapDump)) {
+                                MultipartEntityBuilder entityBuilder =
+                                        MultipartEntityBuilder.create()
+                                                .addPart(
+                                                        FormBodyPartBuilder.create(
+                                                                        "heapDump",
+                                                                        new InputStreamBody(
+                                                                                is,
+                                                                                ContentType
+                                                                                        .APPLICATION_OCTET_STREAM,
+                                                                                heapDumpName))
+                                                                .build())
+                                                .addPart(
+                                                        FormBodyPartBuilder.create(
+                                                                        "jobId",
+                                                                        new StringBody(
+                                                                                requestId,
+                                                                                ContentType
+                                                                                        .TEXT_PLAIN))
+                                                                .build());
+                                req.setEntity(entityBuilder.build());
+                                ClassicHttpResponse res = executeQuiet(req);
+                                Instant finish = Instant.now();
+                                log.trace(
+                                        "{} {} ({} -> {}): {}/{}",
+                                        req.getMethod(),
+                                        res.getCode(),
+                                        heapDumpName,
+                                        req.getRequestUri(),
+                                        FileUtils.byteCountToDisplaySize(is.getByteCount()),
+                                        Duration.between(start, finish));
+                                assertOkStatus(req, res);
+                                return (Void) null;
+                            } catch (IOException ioe) {
+                                throw new CompletionException(ioe);
+                            } finally {
+                                // Heap dump files tend to be very large, clean up after uploading
+                                try {
+                                    Files.delete(heapDump);
+                                } catch (IOException ioe) {
+                                    log.warn("Failed to delete heap dump: ", heapDump.toString());
+                                }
+                                req.reset();
+                            }
+                        },
+                        executor)
+                .whenComplete(
+                        (v, t) -> {
+                            if (t != null) {
+                                log.warn(
+                                        "Heap dump upload of {} to {} failed",
+                                        heapDumpName,
+                                        req.getRequestUri(),
+                                        t);
+                            }
+                        });
     }
 
     public CompletableFuture<Void> upload(
