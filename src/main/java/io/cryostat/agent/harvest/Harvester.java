@@ -74,6 +74,7 @@ public class Harvester implements FlightRecorderListener {
     private final Set<TemplatedRecording> recordings = ConcurrentHashMap.newKeySet();
     private Optional<TemplatedRecording> sownRecording = Optional.empty();
     private final Map<TemplatedRecording, Path> exitPaths = new ConcurrentHashMap<>();
+    private final Map<TemplatedRecording, Future<Void>> onStopUploads = new ConcurrentHashMap<>();
     private final AtomicBoolean exitUploadInitiated = new AtomicBoolean(false);
     // Set synchronously as soon as an exit upload is requested, before any asynchronous work is
     // submitted. Once set, the JVM is on its way down and the Harvester must not destroy any
@@ -308,12 +309,18 @@ public class Harvester implements FlightRecorderListener {
                                                 try {
                                                     recordings.remove(tr);
                                                     Path exitPath = exitPaths.remove(tr);
+                                                    Future<Void> upload = onStopUploads.remove(tr);
                                                     if (exitPath != null) {
-                                                        Files.deleteIfExists(exitPath);
-                                                        log.trace("Deleted temp file {}", exitPath);
+                                                        if (upload instanceof CompletableFuture) {
+                                                            ((CompletableFuture<?>) upload)
+                                                                    .whenComplete(
+                                                                            (v, t) ->
+                                                                                    deleteDump(
+                                                                                            exitPath));
+                                                        } else {
+                                                            deleteDump(exitPath);
+                                                        }
                                                     }
-                                                } catch (IOException e) {
-                                                    log.warn("Could not delete temp file", e);
                                                 } finally {
                                                     startRecording(false);
                                                 }
@@ -704,12 +711,15 @@ public class Harvester implements FlightRecorderListener {
 
     private Future<Void> uploadRecording(TemplatedRecording tr) throws IOException {
         Path exitPath = exitPaths.get(tr);
-        return client.upload(
-                PushType.ON_STOP,
-                Optional.of(tr),
-                maxFiles,
-                additionalLabels(tr.getRecording(), false),
-                exitPath);
+        Future<Void> upload =
+                client.upload(
+                        PushType.ON_STOP,
+                        Optional.of(tr),
+                        maxFiles,
+                        additionalLabels(tr.getRecording(), false),
+                        exitPath);
+        onStopUploads.put(tr, upload);
+        return upload;
     }
 
     Map<String, String> additionalLabels(Recording recording, boolean isSnapshot) {

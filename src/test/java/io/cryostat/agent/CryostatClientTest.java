@@ -306,6 +306,56 @@ class CryostatClientTest {
         }
     }
 
+    @Test
+    void testPushHeapDumpSuccessDeletesFile() throws Exception {
+        Path heapDump = Files.createTempFile("test-heapdump", ".hprof");
+        Files.write(heapDump, new byte[] {1, 2, 3, 4});
+        when(http.execute(any(HttpHost.class), any(HttpPost.class))).thenReturn(response);
+        when(response.getCode()).thenReturn(200);
+
+        CompletableFuture<Void> future = client.pushHeapDump(heapDump, "req-123");
+        future.get(5, TimeUnit.SECONDS);
+
+        verify(http).execute(any(HttpHost.class), any(HttpPost.class));
+        assertFalse(Files.exists(heapDump), "heap dump file should be deleted after upload");
+    }
+
+    @Test
+    void testPushHeapDumpFailureDeletesFile() throws Exception {
+        Path heapDump = Files.createTempFile("test-heapdump", ".hprof");
+        Files.write(heapDump, new byte[] {1, 2, 3, 4});
+        when(http.execute(any(HttpHost.class), any(HttpPost.class)))
+                .thenThrow(new IOException("network error"));
+
+        CompletableFuture<Void> future = client.pushHeapDump(heapDump, "req-123");
+        ExecutionException ex =
+                assertThrows(ExecutionException.class, () -> future.get(5, TimeUnit.SECONDS));
+        assertInstanceOf(IOException.class, ex.getCause());
+
+        verify(http).execute(any(HttpHost.class), any(HttpPost.class));
+        assertFalse(
+                Files.exists(heapDump), "heap dump file should be deleted even if upload fails");
+    }
+
+    @Test
+    void testUploadSuccess() throws Exception {
+        Path recording = Files.createTempFile("test-recording", ".jfr");
+        Files.write(recording, new byte[] {'F', 'L', 'R', 0});
+        try {
+            when(http.execute(any(HttpHost.class), any(HttpPost.class))).thenReturn(response);
+            when(response.getCode()).thenReturn(200);
+
+            CompletableFuture<Void> future =
+                    client.upload(
+                            Harvester.PushType.SCHEDULED, Optional.empty(), 5, Map.of(), recording);
+            future.get(5, TimeUnit.SECONDS);
+
+            verify(http).execute(any(HttpHost.class), any(HttpPost.class));
+        } finally {
+            Files.deleteIfExists(recording);
+        }
+    }
+
     private JsonNode captureRegistrationRequest(CryostatClient client, URI callback)
             throws Exception {
         return capturePostBody(

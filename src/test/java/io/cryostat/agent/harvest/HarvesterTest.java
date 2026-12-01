@@ -37,6 +37,7 @@ import java.util.concurrent.TimeUnit;
 import io.cryostat.agent.CryostatClient;
 import io.cryostat.agent.FlightRecorderHelper;
 import io.cryostat.agent.Registration;
+import io.cryostat.libcryostat.templates.TemplateType;
 
 import jdk.jfr.Recording;
 import org.junit.jupiter.api.AfterEach;
@@ -265,6 +266,67 @@ class HarvesterTest {
         Path dump = runScheduledUploadAndCaptureDump();
 
         assertFalse(Files.exists(dump), "dump should be deleted when the upload cannot start");
+    }
+
+    @Test
+    void testOnStopUploadDeletesExitPathOnlyAfterUploadCompletes() throws Exception {
+        Harvester testHarvester =
+                new Harvester(
+                        executor,
+                        workerPool,
+                        -1L,
+                        "default",
+                        5,
+                        new Harvester.RecordingSettings(),
+                        1L,
+                        new Harvester.RecordingSettings(),
+                        false,
+                        client,
+                        flightRecorderHelper,
+                        registration);
+
+        when(executor.submit(any(Runnable.class)))
+                .thenAnswer(
+                        inv -> {
+                            inv.<Runnable>getArgument(0).run();
+                            return null;
+                        });
+        CompletableFuture<Void> inFlight = new CompletableFuture<>();
+        when(client.upload(eq(Harvester.PushType.ON_STOP), any(), anyInt(), any(), any()))
+                .thenReturn(inFlight);
+
+        recording = new Recording();
+        FlightRecorderHelper.ConfigurationInfo config =
+                new FlightRecorderHelper.ConfigurationInfo(
+                        TemplateType.TARGET, "default", "Default");
+        FlightRecorderHelper.TemplatedRecording tr =
+                new FlightRecorderHelper.TemplatedRecording(config, recording);
+
+        testHarvester.handleNewRecording(tr);
+
+        // Remove destination so dump(exitPath) in recordingStateChanged can write to exitPath
+        recording.setDestination(null);
+        recording.start();
+        recording.stop();
+        testHarvester.recordingStateChanged(recording);
+        recording.close();
+        testHarvester.recordingStateChanged(recording);
+
+        ArgumentCaptor<Path> exitPathCaptor = ArgumentCaptor.forClass(Path.class);
+        verify(client)
+                .upload(
+                        eq(Harvester.PushType.ON_STOP),
+                        any(),
+                        anyInt(),
+                        any(),
+                        exitPathCaptor.capture());
+        Path exitPath = exitPathCaptor.getValue();
+
+        assertTrue(Files.exists(exitPath), "exitPath should exist while upload is in flight");
+
+        inFlight.complete(null);
+
+        assertFalse(Files.exists(exitPath), "exitPath should be deleted after upload completes");
     }
 
     private Path runScheduledUploadAndCaptureDump() throws Exception {
