@@ -18,9 +18,13 @@ package io.cryostat.agent;
 import java.io.IOException;
 import java.io.StringReader;
 import java.lang.management.ManagementFactory;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.UserPrincipal;
 import java.text.ParseException;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -52,8 +56,15 @@ public class FlightRecorderHelper {
             Pattern.compile(
                     "^hotspot-pid-(\\d+)-id-(\\d+)-\\d{4}_\\d{2}_\\d{2}_\\d{2}_\\d{2}_\\d{2}\\.jfr$");
 
+    private static final Logger LOG = LoggerFactory.getLogger(FlightRecorderHelper.class);
+
     private final Logger log = LoggerFactory.getLogger(getClass());
 
+    /**
+     * Takes a snapshot of the data currently held by all active recordings.
+     *
+     * @return the snapshot recording, or empty if there was no data to capture
+     */
     public Optional<Recording> createSnapshot() {
         Recording snapshot = FlightRecorder.getFlightRecorder().takeSnapshot();
         if (snapshot.getSize() == 0) {
@@ -64,6 +75,12 @@ public class FlightRecorderHelper {
         return Optional.of(snapshot);
     }
 
+    /**
+     * Creates a recording, not yet started, configured by the contents of a custom {@code .jfc}
+     * event template.
+     *
+     * @throws ParseException if the template is not a well-formed event configuration
+     */
     public Recording createRecordingWithCustomTemplate(String template)
             throws IOException, ParseException {
         Recording recording = new Recording(Configuration.create(new StringReader(template)));
@@ -71,6 +88,14 @@ public class FlightRecorderHelper {
         return recording;
     }
 
+    /**
+     * Creates a recording, not yet started, configured by a template already known to this JVM,
+     * named or labelled {@code templateNameOrLabel}. The pseudo-template {@code ALL} enables every
+     * event type registered with the {@code FlightRecorder} at its default settings.
+     *
+     * @return the recording and the template it was configured by, or empty if no such template is
+     *     known
+     */
     public Optional<TemplatedRecording> createRecordingWithPredefinedTemplate(
             String templateNameOrLabel) {
         if ("ALL".equals(templateNameOrLabel)) {
@@ -113,6 +138,7 @@ public class FlightRecorderHelper {
         }
     }
 
+    /** Looks up an event template known to this JVM by its name or its label. */
     public Optional<Configuration> getTemplate(String nameOrLabel) {
         Objects.requireNonNull(nameOrLabel);
         return Configuration.getConfigurations().stream()
@@ -120,15 +146,21 @@ public class FlightRecorderHelper {
                 .findFirst();
     }
 
+    /** Checks whether an event template with the given name or label is known to this JVM. */
     public boolean isValidTemplate(String nameOrLabel) {
         Objects.requireNonNull(nameOrLabel);
         return getTemplate(nameOrLabel).isPresent();
     }
 
+    /** Returns every recording currently registered with the {@code FlightRecorder}. */
     public List<Recording> getRecordings() {
         return getRecordings(r -> true);
     }
 
+    /**
+     * Returns the recordings currently registered with the {@code FlightRecorder} that match the
+     * given predicate, or nothing at all if flight recording is unavailable on this JVM.
+     */
     public List<Recording> getRecordings(Predicate<Recording> predicate) {
         if (!FlightRecorder.isAvailable()) {
             log.error("FlightRecorder is unavailable");
@@ -139,6 +171,7 @@ public class FlightRecorderHelper {
                 .collect(Collectors.toList());
     }
 
+    /** Looks up a currently registered recording by its JVM-local ID. */
     public Optional<Recording> getRecording(long id) {
         return getRecordings(r -> r.getId() == id).stream().findFirst();
     }
@@ -157,12 +190,27 @@ public class FlightRecorderHelper {
                 getStartupDumpDirectories(), ProcessHandle.current().pid(), recordingId);
     }
 
+    /**
+     * Checks that a file found by {@link #findStartupDumpFile(long)} is still this JVM's own output
+     * and has not been replaced since it was found. The directory it was found in may be shared
+     * with other local users, so this is worth establishing again before the file is read.
+     */
+    public boolean isOwnDumpFile(Path file) {
+        return currentUser().map(owner -> isOwnedRegularFile(file, owner)).orElse(false);
+    }
+
+    /** Returns the directories this JVM was told to write startup recording dumps into. */
     List<Path> getStartupDumpDirectories() {
         return parseStartupDumpDirectories(
                 ManagementFactory.getRuntimeMXBean().getInputArguments(),
                 ProcessHandle.current().pid());
     }
 
+    /**
+     * Collects the {@code filename} values of every {@code -XX:StartFlightRecording} argument,
+     * expanded as the JVM expands them. The value may name either a file or a directory; it is
+     * returned either way, and only a directory can hold a generated dump file.
+     */
     static List<Path> parseStartupDumpDirectories(List<String> jvmArguments, long pid) {
         List<Path> directories = new ArrayList<>();
         for (String argument : jvmArguments) {
@@ -193,15 +241,43 @@ public class FlightRecorderHelper {
         return directories;
     }
 
+    /**
+     * Finds the newest dump file this JVM wrote for the given recording in any of the given
+     * directories, as the user this JVM runs as.
+     */
     static Optional<Path> findDumpFile(Collection<Path> directories, long pid, long recordingId) {
+        Optional<UserPrincipal> owner = currentUser();
+        if (owner.isEmpty()) {
+            LOG.warn(
+                    "Cannot determine which user this JVM runs as, so no recording dump file can"
+                            + " be established to be its own output");
+            return Optional.empty();
+        }
+        return findDumpFile(directories, pid, recordingId, owner.get());
+    }
+
+    /**
+     * Finds the newest dump file written for the given recording of the given process in any of the
+     * given directories. A file matching the name the JVM generates is only eligible if it can also
+     * be established to be that JVM's own output rather than something an untrusted local user
+     * planted or swapped in before it is served: it must be a regular file, not a symbolic link,
+     * owned by {@code owner}, the user this JVM runs as. A dump directory may well be shared and
+     * writable by others - any file another user creates there is owned by that other user, and is
+     * ignored.
+     *
+     * @param owner the user whose files are trusted, being the one this JVM runs as
+     * @return the candidate with the highest timestamp in its name, or empty if there is none
+     */
+    static Optional<Path> findDumpFile(
+            Collection<Path> directories, long pid, long recordingId, UserPrincipal owner) {
         List<Path> candidates = new ArrayList<>();
         for (Path directory : directories) {
             if (!Files.isDirectory(directory)) {
                 continue;
             }
             try (Stream<Path> files = Files.list(directory)) {
-                files.filter(Files::isRegularFile)
-                        .filter(f -> isDumpFileOf(f, pid, recordingId))
+                files.filter(f -> isDumpFileOf(f, pid, recordingId))
+                        .filter(f -> isOwnedRegularFile(f, owner))
                         .forEach(candidates::add);
             } catch (IOException | RuntimeException e) {
                 continue;
@@ -210,11 +286,66 @@ public class FlightRecorderHelper {
         return candidates.stream().max(Comparator.comparing(FlightRecorderHelper::fileNameOf));
     }
 
+    /**
+     * Returns the user this JVM runs as, read from {@code /proc/self} where that is available so
+     * that the answer is in the same terms as the owner of any other file, and looked up by the
+     * {@code user.name} property otherwise. Empty if neither can establish it.
+     */
+    private static Optional<UserPrincipal> currentUser() {
+        try {
+            Path self = Path.of("/proc/self");
+            if (Files.exists(self)) {
+                return Optional.of(Files.getOwner(self));
+            }
+        } catch (IOException | RuntimeException e) {
+            LOG.debug("Failed to read the owner of /proc/self", e);
+        }
+        try {
+            return Optional.of(
+                    FileSystems.getDefault()
+                            .getUserPrincipalLookupService()
+                            .lookupPrincipalByName(System.getProperty("user.name")));
+        } catch (IOException | RuntimeException e) {
+            LOG.debug("Failed to look up the user this JVM runs as", e);
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * Checks that a file is a regular file owned by the given user, without following symbolic
+     * links, so that neither a link planted under a dump file name nor a file written by another
+     * user can stand in for this JVM's own output.
+     */
+    private static boolean isOwnedRegularFile(Path file, UserPrincipal owner) {
+        try {
+            if (!Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS)
+                    .isRegularFile()) {
+                return false;
+            }
+            if (owner.equals(Files.getOwner(file, LinkOption.NOFOLLOW_LINKS))) {
+                return true;
+            }
+            LOG.warn(
+                    "Ignoring {}: it is named like a recording dump file of this JVM, but is not"
+                            + " owned by the user this JVM runs as",
+                    file);
+            return false;
+        } catch (IOException | RuntimeException e) {
+            LOG.warn("Ignoring {}: cannot determine who owns it", file, e);
+            return false;
+        }
+    }
+
+    /** Returns the file's name component, or an empty string for a path that has none. */
     private static String fileNameOf(Path file) {
         Path name = file.getFileName();
         return name == null ? "" : name.toString();
     }
 
+    /**
+     * Checks whether a file's name is the one the JVM generates when dumping the given recording of
+     * the given process.
+     */
     private static boolean isDumpFileOf(Path file, long pid, long recordingId) {
         Matcher m = DUMP_FILE_NAME.matcher(fileNameOf(file));
         return m.matches()
@@ -222,6 +353,10 @@ public class FlightRecorderHelper {
                 && Long.toString(recordingId).equals(m.group(2));
     }
 
+    /**
+     * Splits a {@code -XX:StartFlightRecording} option list on commas, leaving commas within a
+     * quoted value in place, as the JVM's own option parser does.
+     */
     private static List<String> splitOptions(String options) {
         List<String> parts = new ArrayList<>();
         StringBuilder current = new StringBuilder();
@@ -247,6 +382,7 @@ public class FlightRecorderHelper {
         return parts;
     }
 
+    /** Strips one pair of matching surrounding single or double quotes from an option value. */
     private static String unquote(String value) {
         if (value.length() >= 2) {
             char first = value.charAt(0);

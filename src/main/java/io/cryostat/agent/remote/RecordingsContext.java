@@ -92,6 +92,15 @@ class RecordingsContext implements RemoteContext {
      */
     private final Map<Long, TrackedRecording> trackedRecordings = new ConcurrentHashMap<>();
 
+    /**
+     * IDs of recordings whose deletion is in progress. Stopping or closing a recording notifies the
+     * registered {@link FlightRecorderListener} synchronously, so a recording being deleted would
+     * otherwise be re-tracked by its own state change callback and, having disappeared from {@code
+     * FlightRecorder} with its destination file still in place, frozen into a ghost that outlives
+     * the deletion.
+     */
+    private final Set<Long> deletingRecordings = ConcurrentHashMap.newKeySet();
+
     @Inject
     RecordingsContext(
             SmallRyeConfig config,
@@ -149,6 +158,11 @@ class RecordingsContext implements RemoteContext {
         }
     }
 
+    /**
+     * Tracks a recording the {@code FlightRecorder} reports a state change for, if it is not
+     * tracked already, and reconciles it, so that a recording started outside this context is known
+     * before it stops and disappears.
+     */
     private void onRecordingStateChanged(Recording recording) {
         try {
             long id = recording.getId();
@@ -209,6 +223,11 @@ class RecordingsContext implements RemoteContext {
         }
     }
 
+    /**
+     * Extracts the recording ID from the request path.
+     *
+     * @return the ID, or {@link Long#MIN_VALUE} if the path names no recording
+     */
     private static long extractId(HttpExchange exchange) throws IOException {
         Matcher m = PATH_ID_PATTERN.matcher(exchange.getRequestURI().getPath());
         if (!m.find()) {
@@ -217,6 +236,7 @@ class RecordingsContext implements RemoteContext {
         return Long.parseLong(m.group(1));
     }
 
+    /** Responds with every live recording, along with the ghosts of those that have closed. */
     private void handleGetList(HttpExchange exchange) {
         try (OutputStream response = exchange.getResponseBody()) {
             List<SerializableRecordingDescriptor> recordings =
@@ -237,6 +257,10 @@ class RecordingsContext implements RemoteContext {
         }
     }
 
+    /**
+     * Responds with the data of a single recording: streamed from the live recording if there still
+     * is one, otherwise read from the dump file backing its ghost.
+     */
     private void handleGetRecording(HttpExchange exchange, long recordingId) {
         Optional<Recording> liveRecording = flightRecorder.getRecording(recordingId);
         if (liveRecording.isPresent()) {
@@ -245,12 +269,26 @@ class RecordingsContext implements RemoteContext {
         }
         TrackedRecording info = trackedRecordings.get(recordingId);
         if (info != null && info.ghost() != null) {
-            streamDumpFile(exchange, info.ghostFile());
+            Path ghostFile = info.ghostFile();
+            // a file located by its generated name was found in a directory that may be shared
+            // with other local users, so establish once more that it is still this JVM's own
+            // output and has not been swapped since
+            if (info.ghostFileWasDiscovered() && !flightRecorder.isOwnDumpFile(ghostFile)) {
+                log.warn(
+                        "Refusing to serve {} for recording {}: it is no longer this JVM's own"
+                                + " dump file",
+                        ghostFile,
+                        recordingId);
+                sendHeader(exchange, HttpStatus.SC_NOT_FOUND);
+                return;
+            }
+            streamDumpFile(exchange, ghostFile);
             return;
         }
         sendHeader(exchange, HttpStatus.SC_NOT_FOUND);
     }
 
+    /** Streams an already written recording dump file as the response body. */
     private void streamDumpFile(HttpExchange exchange, Path outputFile) {
         if (!Files.isRegularFile(outputFile)) {
             sendHeader(exchange, HttpStatus.SC_NOT_FOUND);
@@ -271,6 +309,10 @@ class RecordingsContext implements RemoteContext {
         }
     }
 
+    /**
+     * Streams the data of a running recording as the response body, by way of a copy, so that the
+     * recording itself keeps running undisturbed.
+     */
     private void streamLiveRecording(HttpExchange exchange, Recording r) {
         Recording copy = r.copy(true);
         try (InputStream stream = copy.getStream(null, null);
@@ -294,6 +336,10 @@ class RecordingsContext implements RemoteContext {
         }
     }
 
+    /**
+     * Starts a recording as described by the request body, or takes a snapshot of the data held by
+     * the recordings already running, and responds with a descriptor of the result.
+     */
     private void handleStartRecordingOrSnapshot(HttpExchange exchange) throws IOException {
         try (InputStream body = exchange.getRequestBody()) {
             StartRecordingRequest req = mapper.readValue(body, StartRecordingRequest.class);
@@ -353,6 +399,11 @@ class RecordingsContext implements RemoteContext {
         }
     }
 
+    /**
+     * Applies the updates named in the request body to a recording, stopping it if the body asks
+     * for the STOPPED state, and responds with the recording as it stands afterwards. A recording
+     * that is no longer live is handled as a ghost instead.
+     */
     private void handleStopOrUpdate(HttpExchange exchange, long recordingId) throws IOException {
         try {
             boolean shouldStop = false;
@@ -499,9 +550,15 @@ class RecordingsContext implements RemoteContext {
                 recording.getMaxAge() == null ? 0 : recording.getMaxAge().toMillis());
     }
 
+    /**
+     * Deletes a recording: the live {@code Recording} if there still is one, otherwise the ghost
+     * standing in for it, along with the temporary files this context created for it. The recording
+     * is untracked first, and marked as being deleted for the duration of the operation, so that
+     * neither a concurrent reconcile nor the state change callback fired by stopping or closing it
+     * can turn the recording being deleted into a ghost.
+     */
     private void handleDelete(HttpExchange exchange, long recordingId) throws IOException {
-        // untrack first so that a concurrent reconcile does not turn the recording being deleted
-        // into a ghost
+        deletingRecordings.add(recordingId);
         TrackedRecording info = trackedRecordings.remove(recordingId);
         try {
             Optional<Recording> opt = flightRecorder.getRecording(recordingId);
@@ -529,12 +586,23 @@ class RecordingsContext implements RemoteContext {
             log.error("Operation failed", e);
             sendHeader(exchange, HttpStatus.SC_INTERNAL_SERVER_ERROR);
         } finally {
+            // nothing can have been tracked again under this ID while the deletion was in
+            // progress, but a callback delivered after the fact must not leave one behind
+            TrackedRecording reTracked = trackedRecordings.remove(recordingId);
+            deletingRecordings.remove(recordingId);
             if (info != null) {
                 release(info);
+            }
+            if (reTracked != null && reTracked != info) {
+                release(reTracked);
             }
         }
     }
 
+    /**
+     * Brings the bookkeeping up to date with the JDK: tracks every live recording that is not
+     * tracked yet, then reconciles each tracked recording.
+     */
     private void reconcileTrackedRecordings() {
         try {
             for (Recording recording : flightRecorder.getRecordings()) {
@@ -550,15 +618,28 @@ class RecordingsContext implements RemoteContext {
         }
     }
 
+    /**
+     * Begins tracking a recording, replacing any bookkeeping held for the same ID, and schedules
+     * the check for when its duration elapses. A recording whose deletion is in progress is not
+     * tracked, so that the state change its deletion causes cannot resurrect it.
+     *
+     * @param jfcFile the temporary event template file this context wrote for the recording, or
+     *     null if it created none
+     * @param ownedOutputFile the destination file this context created for the recording, or null
+     *     if the destination (if any) belongs to whoever configured it
+     */
     private void track(Recording recording, Path jfcFile, Path ownedOutputFile) {
+        long recordingId = recording.getId();
+        if (deletingRecordings.contains(recordingId)) {
+            return;
+        }
         TrackedRecording previous =
                 trackedRecordings.put(
-                        recording.getId(),
-                        new TrackedRecording(jfcFile, ownedOutputFile, recording));
+                        recordingId, new TrackedRecording(jfcFile, ownedOutputFile, recording));
         if (previous != null) {
             previous.cancelCheck();
         }
-        scheduleCheck(recording.getId(), recording);
+        scheduleCheck(recordingId, recording);
     }
 
     /**
@@ -594,6 +675,11 @@ class RecordingsContext implements RemoteContext {
         }
     }
 
+    /**
+     * Schedules the reconciliation of a running recording for shortly after its duration is due to
+     * elapse, replacing any check already pending for it. A recording that is not running, or that
+     * runs until stopped, has nothing to schedule.
+     */
     private void scheduleCheck(long recordingId, Recording recording) {
         TrackedRecording info = trackedRecordings.get(recordingId);
         if (info == null) {
@@ -615,6 +701,7 @@ class RecordingsContext implements RemoteContext {
                         TimeUnit.MILLISECONDS));
     }
 
+    /** Drops all bookkeeping for a recording, as if it had never existed. */
     private void forget(long recordingId) {
         TrackedRecording info = trackedRecordings.remove(recordingId);
         if (info != null) {
@@ -633,6 +720,7 @@ class RecordingsContext implements RemoteContext {
         deleteJfrSyncOutputQuietly(info.ownedOutputFile);
     }
 
+    /** Deletes a destination file this context created, along with the directory holding it. */
     private void deleteJfrSyncOutputQuietly(Path outputFile) {
         if (outputFile == null) {
             return;
@@ -641,6 +729,7 @@ class RecordingsContext implements RemoteContext {
         deleteQuietly(outputFile.getParent());
     }
 
+    /** Deletes a file if it exists, logging rather than propagating any failure to do so. */
     private void deleteQuietly(Path path) {
         if (path == null) {
             return;
@@ -652,6 +741,7 @@ class RecordingsContext implements RemoteContext {
         }
     }
 
+    /** Responds with a status code and no body. */
     private void sendHeader(HttpExchange exchange, int status) {
         try {
             exchange.sendResponseHeaders(status, BODY_LENGTH_NONE);
@@ -660,6 +750,12 @@ class RecordingsContext implements RemoteContext {
         }
     }
 
+    /**
+     * Rejects a request that would mutate recordings when the agent is not configured to allow API
+     * writes, responding 403.
+     *
+     * @return whether the request may proceed
+     */
     private boolean ensureMethodAccepted(HttpExchange exchange) throws IOException {
         Set<String> alwaysAllowed = Set.of("GET");
         String mtd = exchange.getRequestMethod();
@@ -674,6 +770,10 @@ class RecordingsContext implements RemoteContext {
         return passed;
     }
 
+    /**
+     * Starts and tracks a recording configured by the request: driven by async-profiler if the
+     * request names async-profiler events, and by the JDK alone otherwise.
+     */
     private SerializableRecordingDescriptor startRecording(StartRecordingRequest req)
             throws InvalidEventTemplateException, IOException {
         if (req.requestsJfrSync()) {
@@ -792,24 +892,34 @@ class RecordingsContext implements RemoteContext {
         }
     }
 
+    /**
+     * Returns the template names async-profiler's {@code jfrsync} accepts in place of a path to a
+     * {@code .jfc} file, which are those this JVM has registered.
+     */
     private Set<String> predefinedJfrSyncProfileNames() {
         return Configuration.getConfigurations().stream()
                 .map(Configuration::getName)
                 .collect(Collectors.toSet());
     }
 
+    /** Writes an event template to a temporary {@code .jfc} file for async-profiler to read. */
     private Path writeJfcTempFile(String contents) throws IOException {
         Path jfcFile = Files.createTempFile("cryostat-jfrsync-", ".jfc");
         Files.write(jfcFile, contents.getBytes(StandardCharsets.UTF_8));
         return jfcFile;
     }
 
+    /** Returns the IDs of the recordings currently registered with the {@code FlightRecorder}. */
     private Set<Long> currentRecordingIds() {
         return flightRecorder.getRecordings().stream()
                 .map(Recording::getId)
                 .collect(Collectors.toSet());
     }
 
+    /**
+     * Finds the recording async-profiler created, as the one registered since the IDs were last
+     * taken that is bound to the destination file async-profiler was told to write.
+     */
     private Optional<Recording> findNewRecording(
             Set<Long> recordingIdsBeforeStart, Path expectedOutputFile) {
         return flightRecorder.getRecordings().stream()
@@ -818,6 +928,10 @@ class RecordingsContext implements RemoteContext {
                 .findFirst();
     }
 
+    /**
+     * Applies the duration, size and age limits of the request to a recording async-profiler
+     * created and started, which may already have stopped by the time they can be applied.
+     */
     private void applyRecordingOptions(Recording recording, StartRecordingRequest req) {
         try {
             recording.setDuration(req.duration > 0 ? Duration.ofMillis(req.duration) : null);
@@ -842,6 +956,7 @@ class RecordingsContext implements RemoteContext {
         private Recording recording;
         private SerializableRecordingDescriptor ghost;
         private Path ghostFile;
+        private boolean ghostFileDiscovered;
         private ScheduledFuture<?> check;
 
         TrackedRecording(Path jfcFile, Path ownedOutputFile, Recording recording) {
@@ -869,6 +984,15 @@ class RecordingsContext implements RemoteContext {
         }
 
         /**
+         * Returns whether the file backing the ghost was located by the name the JVM generates,
+         * rather than reported by the recording itself, and so may sit in a directory this JVM does
+         * not control.
+         */
+        synchronized boolean ghostFileWasDiscovered() {
+            return ghostFileDiscovered;
+        }
+
+        /**
          * Freezes the recording into a ghost if it has an on-disk destination. A recording started
          * by {@code -XX:StartFlightRecording} with a directory as its filename reports none, so the
          * file the JVM wrote into that directory is looked up by its generated name instead.
@@ -878,12 +1002,14 @@ class RecordingsContext implements RemoteContext {
                 return;
             }
             Path destination = recording.getDestination();
-            if (destination == null) {
+            boolean discovered = destination == null;
+            if (discovered) {
                 destination = dumpFileFinder.apply(recordingId).orElse(null);
             }
             if (destination != null) {
                 ghost = describeAsStopped(recordingId, recording);
                 ghostFile = destination;
+                ghostFileDiscovered = discovered;
             }
             recording = null;
         }

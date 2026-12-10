@@ -16,9 +16,13 @@
 package io.cryostat.agent;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.io.IOException;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.UserPrincipal;
 import java.util.List;
 import java.util.Optional;
 
@@ -64,6 +68,54 @@ class FlightRecorderHelperDumpFileTest {
                             .isEmpty());
             Files.delete(older);
             Files.delete(newer);
+        } finally {
+            try (var files = Files.list(dir)) {
+                files.forEach(f -> f.toFile().delete());
+            }
+            Files.deleteIfExists(dir);
+        }
+    }
+
+    @Test
+    public void testFindDumpFileIgnoresFileOwnedByAnotherUser() throws Exception {
+        UserPrincipal otherUser;
+        try {
+            otherUser =
+                    FileSystems.getDefault()
+                            .getUserPrincipalLookupService()
+                            .lookupPrincipalByName("root");
+        } catch (IOException | UnsupportedOperationException e) {
+            assumeTrue(false, "no second user principal available to test with");
+            return;
+        }
+        Path dir = Files.createTempDirectory("cryostat-dump-test-");
+        try {
+            Path dump = Files.createFile(dir.resolve("hotspot-pid-7-id-3-2026_01_01_00_00_00.jfr"));
+            assumeTrue(
+                    !otherUser.equals(Files.getOwner(dump)),
+                    "test must not run as the user it treats as untrusted");
+
+            // a file another local user could have planted in a shared dump directory is not
+            // this JVM's own output, whatever it is named
+            assertTrue(FlightRecorderHelper.findDumpFile(List.of(dir), 7, 3, otherUser).isEmpty());
+            assertEquals(Optional.of(dump), FlightRecorderHelper.findDumpFile(List.of(dir), 7, 3));
+        } finally {
+            try (var files = Files.list(dir)) {
+                files.forEach(f -> f.toFile().delete());
+            }
+            Files.deleteIfExists(dir);
+        }
+    }
+
+    @Test
+    public void testFindDumpFileIgnoresSymbolicLink() throws Exception {
+        Path dir = Files.createTempDirectory("cryostat-dump-test-");
+        try {
+            Path target = Files.createFile(dir.resolve("secret.jfr"));
+            Files.createSymbolicLink(
+                    dir.resolve("hotspot-pid-7-id-3-2026_01_01_00_00_00.jfr"), target);
+
+            assertTrue(FlightRecorderHelper.findDumpFile(List.of(dir), 7, 3).isEmpty());
         } finally {
             try (var files = Files.list(dir)) {
                 files.forEach(f -> f.toFile().delete());

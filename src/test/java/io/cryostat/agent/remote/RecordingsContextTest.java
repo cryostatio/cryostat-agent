@@ -577,6 +577,33 @@ class RecordingsContextTest {
     }
 
     @Test
+    void testDeleteOfLiveDestinationBoundRecordingDoesNotLeaveGhost() throws Exception {
+        lenient().when(config.getValue(anyString(), eq(boolean.class))).thenReturn(true);
+        when(config.getValue(anyString(), eq(long.class))).thenReturn(0L);
+        // with the listener registered, closing the recording notifies this context while the
+        // deletion is still in progress
+        ctx.start();
+        Path destination = Files.createTempFile("cryostat-live-delete-", ".jfr");
+        try {
+            Recording recording = startExternalRecording("external-live-delete", destination);
+            long id = recording.getId();
+            assertNotNull(findInList(id), "expected the live recording to be listed");
+
+            mockRequest("DELETE", "/recordings/" + id);
+            ctx.handle(exchange);
+
+            verify(exchange).sendResponseHeaders(204, RemoteContext.BODY_LENGTH_NONE);
+            assertTrue(
+                    flightRecorder.getRecording(id).isEmpty(),
+                    "expected the deleted recording to have been closed");
+            assertNull(
+                    findInList(id), "expected a deleted live recording not to reappear as a ghost");
+        } finally {
+            Files.deleteIfExists(destination);
+        }
+    }
+
+    @Test
     void testRecordingClosedBeforeAnyRequestIsStillTrackedWhenContextWasStarted() throws Exception {
         lenient().when(config.getValue(anyString(), eq(boolean.class))).thenReturn(true);
         when(config.getValue(anyString(), eq(long.class))).thenReturn(0L);
@@ -677,6 +704,17 @@ class RecordingsContextTest {
             assertNotNull(listed, "expected the dump file found by name to back a ghost");
             assertEquals("STOPPED", listed.get("state").asText());
             assertEquals("startup-like", listed.get("name").asText());
+
+            mockRequest("GET", "/recordings/" + id);
+            spyCtx.handle(exchange);
+            verify(exchange).sendResponseHeaders(eq(200), anyLong());
+
+            // the file sits in a directory this JVM does not control, so it is checked again
+            // before it is served: one that is no longer this JVM's own output is not
+            doReturn(false).when(spyHelper).isOwnDumpFile(dump);
+            mockRequest("GET", "/recordings/" + id);
+            spyCtx.handle(exchange);
+            verify(exchange).sendResponseHeaders(404, RemoteContext.BODY_LENGTH_NONE);
 
             mockRequest("DELETE", "/recordings/" + id);
             spyCtx.handle(exchange);
